@@ -40,6 +40,9 @@ thread_local! {
     static WARM_QUEUE: RefCell<VecDeque<(u32, usize, ThumbKey)>> = const { RefCell::new(VecDeque::new()) };
 }
 
+/// Refresh the eviction order from the folder history already in memory.
+pub(crate) fn visited(dir: String, score: impl Fn(&str) -> f32) { WARM.with_borrow_mut(|w| w.visit(dir, score)); }
+
 pub(crate) fn discard_stale() {
     purge_stale_inbox();
     let live = wm::LISTING.current();
