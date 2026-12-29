@@ -43,15 +43,34 @@ unsafe fn collect_windows(vx: i32, vy: i32, bounds: Rect) -> (Vec<Rect>, Vec<isi
     ctx.out
 }
 
-/// The monitor the pointer is on, in overlay-local coordinates.
-unsafe fn pointer_monitor(vx: i32, vy: i32, bounds: Rect) -> Rect {
-    let mut p = POINT { x: 0, y: 0 };
-    GetCursorPos(&mut p);
+/// Translate the monitor under a screen point into overlay coordinates. The virtual
+/// desktop can start left of or above (0, 0).
+unsafe fn monitor_at(p: POINT, vx: i32, vy: i32, bounds: Rect) -> Option<Rect> {
     let mut mi: MONITORINFO = zeroed();
     mi.cbSize = size_of::<MONITORINFO>() as u32;
-    GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut mi);
+    if GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 { return None; }
     let r = mi.rcMonitor;
-    Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }.offset(-vx, -vy).clamp_to(bounds)
+    Some(Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }.offset(-vx, -vy).clamp_to(bounds))
+}
+
+/// Use the same event point for layout and hit-testing, including a remote click with
+/// no preceding mouse move. Never change an existing selection or move during a drag.
+pub(super) unsafe fn move_top_bar(s: &mut St, pt: (i32, i32)) -> bool {
+    if s.mon.contains(pt) || s.drag.is_some() || s.top_pressed || s.sel_pressed { return false; }
+    let p = POINT { x: s.vx + pt.0, y: s.vy + pt.1 };
+    let bounds = Rect { left: 0, top: 0, right: s.w, bottom: s.h };
+    let Some(mon) = monitor_at(p, s.vx, s.vy, bounds) else { return false };
+    if mon == s.mon || !mon.contains(pt) { return false; }
+    let scale = scale_at(p);
+    if scale != s.top_scale {
+        for f in s.top_fonts { DeleteObject(f); }
+        s.top_fonts = fonts(scale);
+        s.top_scale = scale;
+    }
+    s.mon = mon;
+    s.top_bar = ui::top_bar_layout(mon, scale);
+    s.hover_top = None;
+    true
 }
 
 /// The scale of the monitor at `p`, a point of the screen.
@@ -131,8 +150,11 @@ pub(super) unsafe fn run_with_key(video: bool, key: u32) {
     ReleaseDC(null_mut(), scr);
 
     let primary = Rect { left: -vx, top: -vy, right: -vx + GetSystemMetrics(SM_CXSCREEN), bottom: -vy + GetSystemMetrics(SM_CYSCREEN) }.clamp_to(bounds);
-    let scale = scale_at(zeroed()); // the primary monitor holds the point 0, 0
-    let top_bar = ui::top_bar_layout(primary, scale);
+    let mut pointer: POINT = zeroed();
+    GetCursorPos(&mut pointer);
+    let mon = monitor_at(pointer, vx, vy, bounds).unwrap_or(primary);
+    let scale = scale_at(pointer);
+    let top_bar = ui::top_bar_layout(mon, scale);
     let [f_ui, f_ico, f_dim] = fonts(scale);
 
     let initial = if video { Mode::Region } else { modes::load() };
@@ -151,7 +173,7 @@ pub(super) unsafe fn run_with_key(video: bool, key: u32) {
         mode: initial,
         video,
         scroll_hint: None,
-        mon: pointer_monitor(vx, vy, bounds),
+        mon,
         film: None,
         sel: (initial == Mode::Full).then_some(bounds),
         ocr: None,
@@ -237,4 +259,20 @@ fn a_window_hovered_earlier_does_not_set_the_scale_of_another_mode() {
         assert_eq!(active_rect(None, mode, Some(win)), None, "the pointer's monitor, not the window's");
     }
     assert_eq!(active_rect(Some(sel), Mode::Window, Some(win)), Some(sel));
+}
+
+#[test]
+fn toolbar_hits_follow_an_offset_secondary_at_its_own_dpi() {
+    let primary = Rect { left: 2560, top: 360, right: 4480, bottom: 1440 };
+    let left = Rect { left: -2560, top: -360, right: 0, bottom: 1080 }.offset(2560, 360);
+    let old = ui::top_bar_layout(primary, 1.0);
+    let moved = ui::top_bar_layout(left, 1.5);
+    assert!(moved.bar.w() > old.bar.w());
+    assert_eq!((moved.bar.left + moved.bar.right) / 2, 1280);
+    assert!(!moved.bar.intersects(primary));
+    for (action, rect) in moved.items {
+        let point = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+        assert_eq!(ui::hit_top_bar(&moved, point), Some(action));
+        assert_eq!(ui::hit_top_bar(&old, point), None);
+    }
 }
